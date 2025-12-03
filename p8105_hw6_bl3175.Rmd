@@ -1,0 +1,274 @@
+---
+title: "Homework 6 — bl3175"
+output: github_document
+author: "Bing Li"
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(broom)
+library(modelr)
+library(purrr)
+```
+## Problem 1
+
+### Load and clean data
+
+```{r}
+homicides_raw = read_csv("data/homicide-data.csv")
+
+homicides_df = homicides_raw |>
+  mutate(
+    city_state = str_c(city, ", ", state),
+    solved = if_else(disposition == "Closed by arrest", 1, 0),
+    victim_age = as.numeric(victim_age)
+  ) |>
+  filter(
+    !(city_state %in% c("Dallas, TX", "Phoenix, AZ", "Kansas City, MO", "Tulsa, AL")),
+    victim_race %in% c("White", "Black")
+  )
+```
+
+### Baltimore, MD logistic regression
+```{r}
+baltimore_df =
+  homicides_df |> filter(city_state == "Baltimore, MD")
+
+baltimore_fit =
+  glm(solved ~ victim_age + victim_sex + victim_race,
+      data = baltimore_df,
+      family = binomial())
+
+baltimore_results =
+  baltimore_fit |>
+  tidy() |>
+  mutate(
+    OR = exp(estimate),
+    lower = exp(estimate - 1.96 * std.error),
+    upper = exp(estimate + 1.96 * std.error)
+  ) |>
+  filter(term == "victim_sexMale")
+
+baltimore_results
+```
+
+For Baltimore, I fit a logistic regression using age, sex, and race.I extracted the adjusted odds ratio comparing male vs female victims.The OR and confidence interval are shown in the table above.
+
+### Run the model for all cities
+
+```{r}
+city_results =
+  homicides_df |>
+  group_by(city_state) |>
+  nest() |>
+  mutate(
+    model = map(data, ~ glm(solved ~ victim_age + victim_sex + victim_race,
+                            data = .x,
+                            family = binomial())),
+    tidy_res = map(model, tidy)
+  ) |>
+  unnest(tidy_res) |>
+  filter(term == "victim_sexMale") |>
+  mutate(
+    OR = exp(estimate),
+    lower = exp(estimate - 1.96 * std.error),
+    upper = exp(estimate + 1.96 * std.error)
+  ) |>
+  select(city_state, OR, lower, upper)
+```
+
+### Plot ORs for all cities
+```{r}
+city_results |>
+  arrange(OR) |>
+  mutate(city_state = fct_inorder(city_state)) |>
+  ggplot(aes(x = OR, y = city_state)) +
+  geom_point() +
+  geom_errorbarh(aes(xmin = lower, xmax = upper), height = 0.2) +
+  labs(
+    x = "Adjusted OR (Male vs Female)",
+    y = "City",
+    title = "Estimated Odds Ratios by City"
+  )
+```
+
+The plot shows large variation across cities. In most cities, the OR is above 1, meaning homicide cases involving male victims appear slightly more likely to be solved. Some cities have wide confidence intervals, reflecting small sample sizes. Overall, the estimated effects differ substantially across locations.
+
+## Problem 2
+
+```{r}
+library(p8105.datasets)
+data("weather_df")
+
+weather_df =
+  weather_df |>
+  filter(name == "CentralPark_NY") |> 
+  drop_na(tmax, tmin, prcp) 
+```
+
+### Bootstrap
+```{r}
+set.seed(1)
+
+boot_results =
+  tibble(i = 1:5000) |>
+  mutate(
+    boot_sample = map(i, ~ sample_n(weather_df, size = nrow(weather_df), replace = TRUE)),
+    fit = map(boot_sample, ~ lm(tmax ~ tmin + prcp, data = .x)),
+    r2 = map_dbl(fit, ~ glance(.x)$r.squared),
+    beta_prod = map_dbl(
+      fit,
+      ~ {
+        b = tidy(.x)
+        b1 = b$estimate[b$term == "tmin"]
+        b2 = b$estimate[b$term == "prcp"]
+        b1 * b2
+      }
+    )
+  ) |> 
+  select(r2, beta_prod)
+```
+
+### Plot distributions
+```{r}
+boot_results |> 
+  ggplot(aes(x = r2)) +
+  geom_histogram(bins = 40) +
+  labs(title = "Bootstrap distribution of R²")
+```
+
+```{r}
+boot_results |> 
+  ggplot(aes(x = beta_prod)) +
+  geom_histogram(bins = 40) +
+  labs(title = "Bootstrap distribution of β1 × β2")
+```
+
+### 95% CI
+```{r}
+ci_r2 =
+  boot_results |> 
+  summarise(
+    lower = quantile(r2, 0.025),
+    upper = quantile(r2, 0.975)
+  )
+
+ci_beta =
+  boot_results |> 
+  summarise(
+    lower = quantile(beta_prod, 0.025),
+    upper = quantile(beta_prod, 0.975)
+  )
+
+ci_r2
+ci_beta
+```
+
+For this problem I first restricted the data to the Central Park station (`name == "CentralPark_NY"`) and removed days with missing values in `tmax`, `tmin`, or `prcp`. I then generated 5000 bootstrap samples and, in each sample, fit the linear model tmax ~ tmin + prcp.
+For every fitted model I recorded the R² and the product β₁×β₂, where β₁ is the coefficient for `tmin` and β₂ is the coefficient for `prcp`. The histograms above show the bootstrap distributions of these two quantities. The R² values are fairly concentrated, suggesting that the model explains a relatively stable proportion of the variability in `tmax`. The β₁×β₂ estimates are more spread out, indicating more uncertainty in this product.  
+Using the 2.5% and 97.5% quantiles of the 5000 bootstrap estimates, I obtained a 95% confidence interval for R² and for β₁×β₂, as reported in the tables.
+
+## Problem 3
+
+### Load and clean data
+
+```{r}
+birth_df = 
+  read_csv("data/birthweight.csv") |> 
+  janitor::clean_names() |> 
+  mutate(
+    babysex = factor(babysex),
+    frace = factor(frace),
+    mrace = factor(mrace),
+    malform = factor(malform),
+    parity = factor(parity)
+  )
+```
+
+### Model 1: my proposed model
+
+```{r}
+model_main =
+  lm(bwt ~ blength + bhead + gaweeks + babysex + delwt + momage,
+     data = birth_df)
+
+summary(model_main)
+```
+
+### Residuals vs fitted plot
+
+```{r}
+birth_df |>
+  add_predictions(model_main) |>
+  add_residuals(model_main) |>
+  ggplot(aes(x = pred, y = resid)) +
+  geom_point(alpha = 0.4) +
+  geom_hline(yintercept = 0, color = "red") +
+  labs(
+    title = "Residuals vs Fitted Values",
+    x = "Fitted birthweight",
+    y = "Residuals"
+  )
+```
+
+### Model 2: length + gestational age
+
+```{r}
+model_simple =
+  lm(bwt ~ blength + gaweeks, data = birth_df)
+```
+
+### Model 3: full interaction model
+
+```{r}
+model_interact =
+  lm(bwt ~ bhead * blength * babysex, data = birth_df)
+```
+
+### Cross-validated prediction error (MC CV)
+
+```{r}
+set.seed(1)
+
+cv_df =
+  crossv_mc(birth_df, 100) |> 
+  mutate(
+    train = map(train, as_tibble),
+    test  = map(test, as_tibble)
+  ) |> 
+  mutate(
+    fit_main = map(train, ~ lm(bwt ~ blength + bhead + gaweeks + babysex + delwt + momage, data = .x)),
+    fit_simple = map(train, ~ lm(bwt ~ blength + gaweeks, data = .x)),
+    fit_interact = map(train, ~ lm(bwt ~ bhead * blength * babysex, data = .x))
+  ) |> 
+  mutate(
+    rmse_main = map2_dbl(fit_main, test, ~ rmse(model = .x, data = .y)),
+    rmse_simple = map2_dbl(fit_simple, test, ~ rmse(model = .x, data = .y)),
+    rmse_interact = map2_dbl(fit_interact, test, ~ rmse(model = .x, data = .y))
+  )
+```
+
+### RMSE comparison plot
+```{r}
+cv_df |>
+  select(rmse_main, rmse_simple, rmse_interact) |> 
+  pivot_longer(everything(), names_to = "model", values_to = "rmse") |> 
+  ggplot(aes(x = model, y = rmse)) +
+  geom_boxplot() +
+  labs(
+    title = "Cross-validated RMSE for Models",
+    x = "Model",
+    y = "RMSE"
+  )
+```
+
+### Description of my proposed model
+
+For my proposed birthweight model, I included predictors that have clear biological relevance to infant growth. Infant size at birth is primarily determined by skeletal growth and gestational development, so I chose birth length (blength), head circumference (bhead), and gestational age (gaweeks) as the core structural predictors.I also included several maternal demographic and nutritional indicators — maternal age (momage), delivery weight (delwt), and baby sex (babysex) — because maternal health status and fetal sex are known to influence birthweight.This model balances interpretability and predictive performance without relying on highly complex interaction structures. The fitted model explains about 70% of the variation in birthweight (R² ≈ 0.698), and the residuals show no strong patterns, suggesting that the model captures the main linear trends in the data.
+
+### Interpretation of cross-validation results
+
+Using Monte Carlo cross-validation, I compared the predictive performance of the three models. The simple model that included only birth length and gestational age yielded the highest RMSE, indicating limited explanatory power. My proposed main-effects model performed substantially better and showed more stable prediction error across resamples. The full interaction model achieved the lowest RMSE overall, reflecting a modest reduction in prediction error. However, this improvement comes with considerable increases in model complexity and reduced interpretability. Overall, my proposed model offers a strong balance between predictive accuracy and practical usability.
+
+### Residual plot explanation
+The residuals vs fitted plot shows a dense cloud centered around zero with no systematic pattern, suggesting that linearity and homoscedasticity assumptions are reasonably satisfied for my proposed model.
